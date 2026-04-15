@@ -1,0 +1,580 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Flood Escape - 双人逃生</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            background: #1a1a2e;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+            font-family: Arial, sans-serif;
+        }
+        canvas {
+            border: 4px solid #0f3460;
+            background: #0f3460;
+            display: block;
+            image-rendering: pixelated;
+        }
+        #info {
+            position: absolute;
+            top: 10px;
+            left: 10px;
+            color: #fff;
+            font-size: 12px;
+            background: rgba(0,0,0,0.5);
+            padding: 8px;
+            border-radius: 4px;
+        }
+    </style>
+</head>
+<body>
+    <canvas id="canvas"></canvas>
+    <div id="info">
+        <p>P1(红锥): WASD 移动, SPACE 跳跃, E 蓄力弹射</p>
+        <p>P2(毛怪): 方向键 移动, 上 跳跃</p>
+    </div>
+
+    <script>
+        // ==================== 常量层（物理参数） ====================
+        const GR = 1300;        // 上升重力（跳起时较轻）
+        const GF = 2800;        // 下落重力（松键后快速坠落）
+        const JV = -700;        // 一段跳初速
+        const JV2 = -480;       // 二段跳初速
+        const JC = 0.35;        // 松键截断系数
+        const SPD = 290;        // 正常移速
+        const SPD_DEBUFF = 190; // 灵魂债务时移速削减
+        const ACC = 2200;       // 加速度
+        const DEC = 2800;       // 减速度
+        const COY = 0.10;       // 土狼时间
+        const JBF = 0.133;      // 跳跃缓冲
+        const MXF = 1200;       // 最大下落速度
+
+        // 屏幕和游戏尺寸
+        const VW = 1000;        // 视口宽度
+        const VH = 600;         // 视口高度
+        const MAPW = 5000;      // 地图宽度（关卡长度）
+        const MAPH = 1200;      // 地图高度
+
+        // ==================== 游戏状态 ====================
+        const canvas = document.getElementById('canvas');
+        const ctx = canvas.getContext('2d');
+        canvas.width = VW;
+        canvas.height = VH;
+
+        let gameRunning = true;
+        let camX = 0;           // 相机X位置
+        let waterX = 0;         // 水位X位置（从左边界开始）
+        let waterSpeed = 20;    // 水位推进速度
+
+        // 键位状态
+        const keys = {};
+        window.addEventListener('keydown', e => keys[e.key] = true);
+        window.addEventListener('keyup', e => keys[e.key] = false);
+
+        // ==================== 工具函数 ====================
+        function clamp(v, min, max) {
+            return Math.max(min, Math.min(max, v));
+        }
+
+        function dist(x1, y1, x2, y2) {
+            const dx = x2 - x1;
+            const dy = y2 - y1;
+            return Math.sqrt(dx*dx + dy*dy);
+        }
+
+        function sign(x) {
+            return x > 0 ? 1 : x < 0 ? -1 : 0;
+        }
+
+        // ==================== 平台生成（水平梯度难度） ====================
+        let platforms = [];
+
+        function generatePlatforms() {
+            platforms = [];
+
+            // 起始平台（最左侧）
+            platforms.push({
+                x: 50, y: VH / 2, w: 150, h: 40, type: 'normal', props: {}
+            });
+
+            // 段1：学习区（0-800px）- 平台多，密集
+            for (let i = 0; i < 8; i++) {
+                const x = 200 + i * 80;
+                const y = VH/2 - 150 + Math.sin(i * 0.7) * 100 + Math.random() * 60;
+                const w = 80 + Math.random() * 40;
+                const h = 30;
+                platforms.push({ x, y, w, h, type: 'normal', props: {} });
+            }
+
+            // 段2：过渡区（800-2000px）- 弹射门、压力板
+            for (let i = 0; i < 10; i++) {
+                const x = 800 + i * 120;
+                const y = VH/2 - 200 + Math.sin(i * 0.5) * 150 + Math.random() * 80;
+                const w = 90 + Math.random() * 50;
+                const h = 35;
+                const typeRand = Math.random();
+                let type = 'normal';
+                if (typeRand > 0.7) type = 'pressureA';
+                if (typeRand > 0.85) type = 'pressureB';
+                platforms.push({ x, y, w, h, type, props: {} });
+            }
+
+            // 段3：高难区（2000+px）- 稀疏、需要弹射
+            for (let i = 0; i < 8; i++) {
+                const x = 2000 + i * 200;
+                const y = VH/2 - 250 + Math.sin(i * 0.3) * 200;
+                const w = 100;
+                const h = 40;
+                const typeRand = Math.random();
+                let type = 'normal';
+                if (typeRand > 0.6) type = 'gateNear';  // 需要弹射的门
+                platforms.push({ x, y, w, h, type, props: {} });
+            }
+
+            // 终点平台
+            platforms.push({
+                x: MAPW - 200, y: VH/2, w: 200, h: 60, type: 'finish', props: {}
+            });
+        }
+
+        generatePlatforms();
+
+        // ==================== 玩家对象工厂 ====================
+        function mkPlayer(id, startX, startY, controlMap) {
+            return {
+                id,
+                x: startX,
+                y: startY,
+                vx: 0,
+                vy: 0,
+                w: 30,
+                h: 50,
+
+                jumps: 2,               // 可用跳跃次数
+                coyoteTime: 0,          // 土狼时间计时器
+                jumpBufferTime: 0,      // 跳跃缓冲计时器
+                onGround: false,
+                lastGroundY: startY,
+
+                controls: controlMap,   // { left, right, jump }
+                facing: 1,              // 1=右, -1=左
+
+                // 动画和视觉
+                sx: 1, sy: 1,           // squash拉伸
+                trail: [],              // 残影数组
+
+                // 状态
+                inDebuff: false,        // 灵魂债务状态
+                drowned: false,         // 已落水
+                deathTime: 0,
+
+                // 弹射状态
+                launcherState: 'idle',  // idle, anchor, loaded, charging
+                launchPower: 0,
+                chargeTime: 0,
+
+                // 工具函数
+                addTrail() {
+                    if (Math.abs(this.vx) > 100) {
+                        this.trail.push({
+                            x: this.x,
+                            y: this.y,
+                            sx: this.sx,
+                            sy: this.sy,
+                            alpha: 1
+                        });
+                    }
+                },
+
+                updateTrail() {
+                    this.trail = this.trail.filter(t => {
+                        t.alpha *= 0.68;
+                        return t.alpha > 0.05;
+                    });
+                }
+            };
+        }
+
+        const P1 = mkPlayer(1, 100, VH/2, {
+            left: () => keys['a'] || keys['A'],
+            right: () => keys['d'] || keys['D'],
+            jump: () => keys[' '],
+            skill: () => keys['e'] || keys['E']
+        });
+
+        const P2 = mkPlayer(2, 100, VH/2 + 80, {
+            left: () => keys['ArrowLeft'],
+            right: () => keys['ArrowRight'],
+            jump: () => keys['ArrowUp']
+        });
+
+        // ==================== 更新玩家逻辑 ====================
+        function updatePlayer(p, dt) {
+            if (p.drowned) return;
+
+            const spd = p.inDebuff ? SPD_DEBUFF : SPD;
+            const targetVx = 0;
+
+            // 水平输入
+            if (p.controls.left()) {
+                p.vx = Math.max(p.vx - ACC * dt, -spd);
+                p.facing = -1;
+            } else if (p.controls.right()) {
+                p.vx = Math.min(p.vx + ACC * dt, spd);
+                p.facing = 1;
+            } else {
+                // 松键减速
+                if (p.vx > 0) {
+                    p.vx = Math.max(0, p.vx - DEC * dt);
+                } else if (p.vx < 0) {
+                    p.vx = Math.min(0, p.vx + DEC * dt);
+                }
+            }
+
+            // 更新土狼时间和跳跃缓冲
+            if (p.onGround) {
+                p.coyoteTime = COY;
+                p.jumps = 2;
+            } else {
+                p.coyoteTime = Math.max(0, p.coyoteTime - dt);
+            }
+
+            p.jumpBufferTime = Math.max(0, p.jumpBufferTime - dt);
+            if (p.controls.jump()) {
+                p.jumpBufferTime = JBF;
+            }
+
+            // 跳跃
+            if (p.jumpBufferTime > 0) {
+                if (p.coyoteTime > 0 && p.jumps > 0) {
+                    // 一段跳
+                    p.vy = JV;
+                    p.coyoteTime = 0;
+                    p.jumps--;
+                    p.jumpBufferTime = 0;
+                } else if (p.jumps > 1) {
+                    // 二段跳
+                    p.vy = JV2;
+                    p.jumps--;
+                    p.jumpBufferTime = 0;
+                }
+            }
+
+            // 松键截断（可变跳跃高度）
+            if (!p.controls.jump() && p.vy < 0) {
+                p.vy *= JC;
+            }
+
+            // 重力
+            const gravity = p.vy < 0 ? GR : GF;
+            const gravityMult = p.inDebuff ? 1.15 : 1;
+            p.vy = Math.min(p.vy + gravity * gravityMult * dt, MXF);
+
+            // 移动
+            p.x += p.vx * dt;
+            p.y += p.vy * dt;
+
+            // 碰撞检测（X边界）
+            p.x = clamp(p.x, 0, MAPW - p.w);
+
+            // Y碰撞检测
+            p.onGround = false;
+            for (let plat of platforms) {
+                const overlapX = p.x + p.w > plat.x && p.x < plat.x + plat.w;
+                const overlapY = p.y + p.h > plat.y && p.y < plat.y + plat.h + 20;
+
+                if (overlapX && overlapY && p.vy >= 0) {
+                    // 踩到平台
+                    p.y = plat.y - p.h;
+                    p.vy = 0;
+                    p.onGround = true;
+                    p.lastGroundY = p.y;
+
+                    // 处理特殊平台效果
+                    if (plat.type === 'pressureA' || plat.type === 'pressureB') {
+                        plat.props.activated = true;
+                    }
+                }
+            }
+
+            // Squash回弹（拉伸动画）
+            p.sx += (1 - p.sx) * 0.2;
+            p.sy += (1 - p.sy) * 0.2;
+
+            // 落水检测（X < 水位）
+            if (p.x < waterX) {
+                p.drowned = true;
+                p.deathTime = 0;
+            }
+
+            // 添加残影
+            p.addTrail();
+            p.updateTrail();
+        }
+
+        // ==================== 更新水位 ====================
+        function updateWater(dt) {
+            // 水位根据高度加速（这里简化为固定速度）
+            const avgX = (P1.x + P2.x) / 2;
+
+            // 根据逃生进度调整水速
+            const progress = avgX / MAPW;
+            waterSpeed = 20 + progress * 80;  // 越逃越快
+
+            waterX += waterSpeed * dt;
+
+            // 游戏失败条件：都落水
+            if (P1.drowned && P2.drowned) {
+                gameRunning = false;
+            }
+
+            // 游戏胜利条件：都到达终点
+            if (P1.x > MAPW - 100 && P2.x > MAPW - 100) {
+                gameRunning = false;
+            }
+        }
+
+        // ==================== 更新相机 ====================
+        function updateCamera(dt) {
+            const alive = [P1, P2].filter(p => !p.drowned);
+            if (alive.length === 0) return;
+
+            // 跟随最右边的玩家
+            const refX = Math.max(...alive.map(p => p.x));
+            const targetX = refX - VW * 0.35;  // 屏幕35%处
+            camX += (targetX - camX) * (1 - Math.pow(0.004, dt));
+        }
+
+        // ==================== 绘制函数 ====================
+        function drawBg() {
+            // 渐变背景
+            const grad = ctx.createLinearGradient(0, 0, 0, VH);
+            grad.addColorStop(0, '#1a3a52');
+            grad.addColorStop(1, '#0d1f2d');
+            ctx.fillStyle = grad;
+            ctx.fillRect(0, 0, VW, VH);
+
+            // 视差纹理（横向）
+            ctx.strokeStyle = 'rgba(255,255,255,0.05)';
+            ctx.lineWidth = 1;
+            const offset = (waterX / 2) % 100;
+            for (let x = -offset; x < VW + 100; x += 100) {
+                ctx.beginPath();
+                ctx.moveTo(x, 0);
+                ctx.lineTo(x + 50, VH);
+                ctx.stroke();
+            }
+        }
+
+        function drawPlatforms() {
+            for (let plat of platforms) {
+                const screenX = plat.x - camX;
+                if (screenX + plat.w < -10 || screenX > VW + 10) continue;
+
+                // 平台颜色
+                let color = '#3a7ca5';
+                if (plat.type === 'pressureA') color = '#5a5a7a';
+                if (plat.type === 'pressureB') color = '#5a7a5a';
+                if (plat.type === 'gateNear') color = '#8a5a3a';
+                if (plat.type === 'finish') color = '#7a9a3a';
+
+                // 绘制平台
+                ctx.fillStyle = color;
+                ctx.fillRect(screenX, plat.y, plat.w, plat.h);
+
+                // 苔藓纹理
+                ctx.fillStyle = 'rgba(0,0,0,0.2)';
+                for (let i = 0; i < plat.w; i += 8) {
+                    ctx.fillRect(screenX + i, plat.y + plat.h - 4, 4, 4);
+                }
+
+                // 类型标签
+                ctx.fillStyle = '#fff';
+                ctx.font = '10px Arial';
+                if (plat.type === 'pressureA') ctx.fillText('A', screenX + 5, plat.y + 15);
+                if (plat.type === 'pressureB') ctx.fillText('B', screenX + 5, plat.y + 15);
+                if (plat.type === 'gateNear') ctx.fillText('→', screenX + plat.w/2 - 5, plat.y + 20);
+            }
+        }
+
+        function drawPlayer(p) {
+            const screenX = p.x - camX;
+            const screenY = p.y;
+
+            if (p.id === 1) {
+                // P1：红锥形角色
+                ctx.save();
+                ctx.translate(screenX + p.w/2, screenY + p.h/2);
+                ctx.scale(p.sx * p.facing, p.sy);
+
+                // 身体
+                ctx.fillStyle = '#ff4444';
+                ctx.beginPath();
+                ctx.moveTo(0, -p.h/2);
+                ctx.lineTo(p.w/2, p.h/2);
+                ctx.lineTo(-p.w/2, p.h/2);
+                ctx.fill();
+
+                // 眼睛
+                ctx.fillStyle = '#fff';
+                ctx.beginPath();
+                ctx.arc(-5, -5, 3, 0, Math.PI * 2);
+                ctx.fill();
+                ctx.fillStyle = '#000';
+                ctx.beginPath();
+                ctx.arc(-5, -5, 1.5, 0, Math.PI * 2);
+                ctx.fill();
+
+                ctx.restore();
+            } else {
+                // P2：毛怪
+                ctx.save();
+                ctx.translate(screenX + p.w/2, screenY + p.h/2);
+                ctx.scale(p.sx * p.facing, p.sy);
+
+                // 身体（圆角方块）
+                ctx.fillStyle = '#4a7a9a';
+                ctx.fillRect(-p.w/2, -p.h/2, p.w, p.h);
+
+                // 毛发（放射）
+                ctx.strokeStyle = '#2a5a7a';
+                ctx.lineWidth = 2;
+                for (let i = 0; i < 8; i++) {
+                    const ang = (i / 8) * Math.PI * 2;
+                    const len = 15;
+                    ctx.beginPath();
+                    ctx.moveTo(
+                        Math.cos(ang) * p.w/2,
+                        Math.sin(ang) * p.h/2
+                    );
+                    ctx.lineTo(
+                        Math.cos(ang) * (p.w/2 + len),
+                        Math.sin(ang) * (p.h/2 + len)
+                    );
+                    ctx.stroke();
+                }
+
+                // 大眼睛
+                ctx.fillStyle = '#fff';
+                ctx.beginPath();
+                ctx.arc(-6, -8, 4, 0, Math.PI * 2);
+                ctx.fill();
+                ctx.fillStyle = '#000';
+                ctx.beginPath();
+                ctx.arc(-6, -8, 2, 0, Math.PI * 2);
+                ctx.fill();
+
+                ctx.restore();
+            }
+
+            // 残影
+            for (let trail of p.trail) {
+                ctx.fillStyle = `rgba(${p.id === 1 ? '255,68,68' : '74,122,154'}, ${trail.alpha * 0.3})`;
+                ctx.fillRect(trail.x - camX, trail.y, p.w * trail.sx, p.h * trail.sy);
+            }
+        }
+
+        function drawWater() {
+            const screenWaterX = waterX - camX;
+
+            // 水体渐变
+            const grad = ctx.createLinearGradient(screenWaterX, 0, screenWaterX + 100, 0);
+            grad.addColorStop(0, 'rgba(220, 53, 69, 0.6)');
+            grad.addColorStop(1, 'rgba(220, 53, 69, 0)');
+
+            ctx.fillStyle = grad;
+            ctx.fillRect(screenWaterX - 200, 0, 300, VH);
+
+            // 波浪效果
+            ctx.strokeStyle = 'rgba(220, 53, 69, 0.8)';
+            ctx.lineWidth = 3;
+            ctx.beginPath();
+            ctx.moveTo(screenWaterX, 0);
+            for (let y = 0; y < VH; y += 10) {
+                const wave = Math.sin(y * 0.02 + waterX * 0.02) * 10;
+                ctx.lineTo(screenWaterX + wave, y);
+            }
+            ctx.stroke();
+
+            // 左侧危险框
+            if (screenWaterX > -100 && screenWaterX < VW) {
+                ctx.strokeStyle = 'rgba(220, 53, 69, 0.8)';
+                ctx.lineWidth = 3;
+                ctx.strokeRect(0, 0, VW, VH);
+            }
+        }
+
+        function drawHUD() {
+            // 水位进度条（左上）
+            const progress = waterX / MAPW;
+            const barW = 200;
+            const barX = 10;
+            const barY = 10;
+
+            ctx.fillStyle = '#333';
+            ctx.fillRect(barX, barY, barW, 20);
+            ctx.fillStyle = '#ff4444';
+            ctx.fillRect(barX, barY, barW * progress, 20);
+
+            // 文字
+            ctx.fillStyle = '#fff';
+            ctx.font = 'bold 14px Arial';
+            ctx.fillText('水位进度', barX + 5, barY + 35);
+            ctx.fillText(`${Math.floor(progress * 100)}%`, barX + 5, barY + 50);
+
+            // 玩家状态
+            ctx.font = '12px Arial';
+            ctx.fillStyle = P1.drowned ? '#666' : '#fff';
+            ctx.fillText(`P1: ${Math.floor(P1.x)}px`, 10, VH - 40);
+            ctx.fillStyle = P2.drowned ? '#666' : '#fff';
+            ctx.fillText(`P2: ${Math.floor(P2.x)}px`, 10, VH - 20);
+
+            // 胜利/失败
+            if (!gameRunning) {
+                ctx.fillStyle = 'rgba(0,0,0,0.7)';
+                ctx.fillRect(0, 0, VW, VH);
+                ctx.fillStyle = '#fff';
+                ctx.font = 'bold 32px Arial';
+                const txt = P1.x > MAPW - 100 && P2.x > MAPW - 100 ? '胜利！' : '失败！';
+                ctx.fillText(txt, VW/2 - 60, VH/2);
+            }
+        }
+
+        // ==================== 主循环 ====================
+        let lastTime = Date.now();
+
+        function update(currentTime) {
+            const dt = Math.min((currentTime - lastTime) / 1000, 0.05);
+            lastTime = currentTime;
+
+            if (gameRunning) {
+                updateWater(dt);
+                updatePlayer(P1, dt);
+                updatePlayer(P2, dt);
+                updateCamera(dt);
+            }
+
+            // 绘制
+            ctx.save();
+            ctx.translate(-camX, 0);
+            drawBg();
+            drawPlatforms();
+            drawWater();
+            ctx.restore();
+
+            drawPlayer(P1);
+            drawPlayer(P2);
+            drawHUD();
+
+            requestAnimationFrame(update);
+        }
+
+        requestAnimationFrame(update);
+    </script>
+</body>
+</html>
